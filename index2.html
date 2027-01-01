@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>몸으로 배틀 월드</title>
+<style>
+body{margin:0;background:#14132b;color:#fff;font-family:system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;text-align:center}
+#wrap{position:relative;max-width:min(1100px,calc((100vh - 120px)*16/9));margin:0 auto}
+#game{width:100%;display:block;background:#222}
+#cam{position:absolute;right:8px;top:12%;width:22%;border:2px solid #fff;border-radius:8px;background:#000}
+#bar{padding:8px}
+button,select,input{font-size:18px;padding:10px 16px;margin:4px;border-radius:10px;border:0}
+button{background:#ffcc33;color:#222;font-weight:700;cursor:pointer}
+#wardrobe{display:none;position:absolute;left:3%;top:10%;width:68%;max-height:85%;overflow:auto;background:#26244bf2;border-radius:16px;padding:10px;text-align:left}
+#wardrobe button{font-size:16px;padding:8px 12px}
+#wardrobe button.on{outline:4px solid #fff}
+#maker{display:none;max-height:90%;overflow:auto;position:absolute;left:3%;top:8%;width:68%;background:#26244bf2;border-radius:16px;padding:14px;text-align:left}
+#msg{min-height:1.5em;color:#ffe58a;font-size:20px}
+small{color:#bbb}
+li{margin:4px 0}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="game" width="960" height="540"></canvas>
+<canvas id="cam" width="320" height="240"></canvas>
+<div id="wardrobe"><h3>👕 옷가게</h3><div id="opts"></div><button id="wclose">다 골랐어요</button></div>
+<div id="maker">
+<h2>✨ 공격 추가 창</h2>
+이름 <input id="aname" value="내 필살기" maxlength="10">
+<select id="atype"><option value="tornado">🌪️ 회오리 (자세 1개)</option><option value="combo">👊 연속 공격 (하나·둘·셋 자세 3개)</option></select>
+<button id="rec">🎥 자세 녹화 시작</button><button id="close">닫기</button>
+<div id="recmsg">녹화를 누르고 뒤로 물러나서, 숫자가 끝날 때 자세를 잡으세요.</div>
+<ul id="list"></ul>
+</div>
+</div>
+<div id="msg">시작 버튼을 눌러 주세요</div>
+<div id="bar">
+<button id="start">📷 카메라로 시작</button>
+<button id="practice">⌨️ 키보드 연습</button>
+<button id="open">✨ 공격 추가</button>
+<button id="act">🙌 들어가기·말하기</button>
+<button id="home">🏘️ 마을로</button>
+<br><small>제자리걸음: 걷기 · 제자리 점프: 점프 · 몸 기울이기: 방향 · 주먹/발차기: 옆으로 뻗기 · 박치기: 고개 푹 숙이기 · 엉덩이: 옆으로 쭉 빼기 · 들어가기·말하기: 두 손 번쩍<br>
+키보드: ←→ 걷기, ↑ 점프, J 주먹, K 발차기, L 박치기, ; 엉덩이, E 두 손 번쩍 · 주변에 부딪힐 물건이 없는 곳에서 하세요</small>
+</div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), g=$('game').getContext('2d'), c=$('cam').getContext('2d');
+const J=[0,11,12,13,14,15,16,23,24,25,26,27,28];
+const BONES=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+const WORLD=2400, GROUND=470;
+let hint='', since=0, mode='idle', pose=null, base=null, calib=[], custom=[], recording=null, keys={}, video=null, landmarker=null;
+try{custom=JSON.parse(localStorage.getItem('bodyBattleAttacks'))||[]}catch(e){}
+const S={x:300,hp:100,face:1,score:0,wave:0,enemies:[],fx:[],state:'wait',walkUntil:0,jumpT:0,leg:0,cool:{},prev:null,handsUp:0,log:[]};
+
+const mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function info(p){const sh=mid(p[11],p[12]),hip=mid(p[23],p[24]),an=mid(p[27],p[28]);return{sh,hip,an,t:Math.max(dist(sh,hip),.05)}}
+function feature(p){const {sh,t}=info(p);return [13,14,15,16,25,26,27,28].map(i=>({x:(p[i].x-sh.x)/t,y:(p[i].y-sh.y)/t}))}
+const diff=(a,b)=>a.reduce((s,q,i)=>s+dist(q,b[i]),0)/a.length;
+
+function ready(now,name,ms){if((S.cool[name]||0)>now)return false;S.cool[name]=now+ms;return true}
+
+// 관절 위치 한 장을 읽어서 동작을 알아낸다
+function onPose(p,now,legsSeen=true,kneesSeen=legsSeen){
+  pose=p;
+  if(recording)return;
+  const I=info(p),t=I.t;
+  if(!base){
+    calib.push(I);
+    if(calib.length>=30){
+      const avg=f=>calib.reduce((s,v)=>s+f(v),0)/calib.length;
+      base={hipY:avg(v=>v.hip.y),head:0,t:avg(v=>v.t)};
+      base.head=(I.sh.y-p[0].y)/t;
+      S.state='play';say('시작! 마을을 둘러보세요');
+    }
+    return;
+  }
+  if(S.state==='wait')S.state='play';
+  const handsUp=p[15].y<p[0].y&&p[16].y<p[0].y;
+  if(S.state==='over'||S.state==='win'){
+    S.handsUp=handsUp?S.handsUp||now:0;
+    if(S.handsUp&&now-S.handsUp>1500)goVillage();
+    return;
+  }
+  if(scene==='village'){
+    if(!handsUp){S.handsUp=0;S.handsLock=false}
+    else if(!S.handsLock){S.handsUp=S.handsUp||now;if(now-S.handsUp>800){S.handsLock=true;interact()}}
+  }
+  const prev=S.prev||{p,now,I};S.prev={p,now,I};
+  const dt=Math.max((now-prev.now)/1000,.001);
+
+  // 방향: 어깨가 골반보다 한쪽으로 기울면
+  const hipOff=(I.hip.x-I.an.x)/t, shOff=(I.sh.x-I.an.x)/t, lean=(I.sh.x-I.hip.x)/t;
+  const butt=legsSeen&&Math.abs(hipOff)>.38&&Math.abs(shOff)<Math.abs(hipOff)*.5;
+  if(butt){if(ready(now,'butt',900))attack('엉덩이',Math.sign(hipOff),100,25,'#ff77aa')}
+  else if(Math.abs(lean)>.22)S.face=Math.sign(lean);
+
+  // 걷기: 무릎이 번갈아 올라감 / 발차기: 발목이 높이 올라감
+  const footDiff=(p[28].y-p[27].y)/t, kneeDiff=(p[26].y-p[25].y)/t;
+  let kicking=false;
+  const foot=footDiff>0?p[27]:p[28];
+  kicking=legsSeen&&Math.abs(footDiff)>.4&&Math.abs(foot.x-I.hip.x)/t>.55;
+  if(kicking){if(ready(now,'kick',600))attack('발차기',Math.sign(foot.x-I.hip.x),150,20,'#55ddff')}
+  else if(kneesSeen&&Math.abs(kneeDiff)>.09){
+    const leg=Math.sign(kneeDiff);
+    if(leg!==S.leg){if(S.leg)S.walkUntil=now+900;S.leg=leg}
+  }
+  if(legsSeen){
+    // 점프: 골반과 두 발이 함께 올라감
+    if(base.hipY-I.hip.y>base.t*.18&&Math.abs(footDiff)<.35&&ready(now,'jump',800)){S.jumpT=now;note('점프')}
+  }
+
+  // 주먹: 손목을 옆으로 빠르게 쭉 뻗음
+  for(const [s,e,w] of [[11,13,15],[12,14,16]]){
+    const ext=(p[w].x-p[s].x)/t, before=(prev.p[w].x-prev.p[s].x)/t;
+    if(Math.abs(ext)>.85&&Math.abs(p[w].y-p[s].y)/t<.6&&(Math.abs(ext)-Math.abs(before))/dt>1.5&&ready(now,'punch'+w,450))
+      attack('주먹',Math.sign(ext),115,12,'#ffdd44');
+  }
+  // 박치기: 고개를 푹 숙임
+  const head=(I.sh.y-p[0].y)/t;
+  if(head<base.head*.55&&ready(now,'head',900))attack('박치기',S.face,95,22,'#ff8844');
+
+  checkCustom(p,now);
+}
+
+function checkCustom(p,now){
+  const f=feature(p);
+  for(const a of custom){
+    const step=a.step||0;
+    if(step&&now>a.until){a.step=0;continue}
+    if(diff(f,a.poses[a.step||0])<.3){
+      if(a.type==='combo'&&(a.step||0)<2){a.step=(a.step||0)+1;a.until=now+2500;pop(['하나!','둘!'][a.step-1],S.x,200,'#fff')}
+      else if(ready(now,'c'+a.name,3000)){a.step=0;
+        if(a.type==='tornado')attack(a.name,0,260,45,'#88ffcc');
+        else{pop('셋!',S.x,200,'#fff');attack(a.name,0,200,60,'#cc88ff')}
+      }
+    }
+  }
+}
+
+let scene='village', npcSay=null;
+const SPOTS=[{x:600,type:'shop',name:'옷가게',color:'#e07aa8'},
+ {x:1050,type:'npc',name:'토토',face:'🐰',lines:['안녕! 새 옷은 옷가게에서 골라.','제자리걸음을 하면 걸을 수 있어.','몸을 기울이면 방향이 바뀌어!']},
+ {x:1500,type:'arena',name:'배틀장',color:'#d9544f'},
+ {x:1980,type:'npc',name:'로보',face:'🤖',lines:['삐빅! 배틀장에 몬스터가 있다.','공격 추가로 필살기를 만들어라.','점프하면 몬스터를 피할 수 있다.']}];
+const LOOK_OPTS={top:['상의',['#ffcc33','#4da3ff','#ff6fae','#5fd38a','#b57bff']],pants:['바지',['#ffcc33','#33415c','#8b5a2b','#e5484d','#222222']],hair:['머리',['없음','짧은 머리','긴 머리','뾰족 머리']],hairColor:['머리색',['#3a2418','#111111','#f2c14e','#ff5d8f']],hat:['모자',['없음','모자','왕관','토끼 귀']]};
+let look={top:'#ffcc33',pants:'#ffcc33',hair:'없음',hairColor:'#3a2418',hat:'없음'};
+try{Object.assign(look,JSON.parse(localStorage.getItem('bodyBattleLook'))||{})}catch(e){}
+const panelOpen=()=>$('maker').style.display==='block'||$('wardrobe').style.display==='block';
+const nearSpot=()=>scene==='village'?SPOTS.find(q=>Math.abs(q.x-S.x)<140):null;
+function renderLook(){
+  const box=$('opts');box.textContent='';
+  for(const [key,[label,list]] of Object.entries(LOOK_OPTS)){
+    const row=document.createElement('div');row.append(label+' ');
+    for(const v of list){const b=document.createElement('button');
+      if(v[0]==='#'){b.style.background=v;b.textContent='　';b.setAttribute('aria-label',label+' '+v)}else b.textContent=v;
+      b.dataset.k=key;b.dataset.v=v;if(look[key]===v)b.className='on';
+      b.onclick=()=>{look[key]=v;try{localStorage.setItem('bodyBattleLook',JSON.stringify(look))}catch(e){}renderLook()};row.append(b)}
+    box.append(row);
+  }
+}
+function goVillage(){
+  if(scene==='arena')S.x=1500;
+  scene='village';Object.assign(S,{hp:100,enemies:[],fx:[],wave:0,handsUp:0,handsLock:true});
+  if(S.state!=='wait')S.state='play';say('마을이에요');
+}
+function interact(){
+  if(panelOpen())return;
+  const q=nearSpot();if(!q){say('가게나 친구 가까이 가 보세요');return}
+  if(q.type==='shop'){$('wardrobe').style.display='block';renderLook()}
+  else if(q.type==='arena'){scene='arena';if(S.state!=='wait')S.state='play';Object.assign(S,{x:300,hp:100,score:0,wave:0,enemies:[],fx:[]});say('배틀 시작!')}
+  else{q.i=((q.i??-1)+1)%q.lines.length;npcSay={q,text:q.lines[q.i],until:performance.now()+4000}}
+}
+function note(n){S.log.push(n);if(S.log.length>50)S.log.shift()}
+function pop(text,x,y,color,r){S.fx.push({text,x,y,color,r,life:40})}
+function say(t){$('msg').textContent=t}
+function attack(name,dir,range,dmg,color){
+  note(name);
+  if(dir)S.face=dir;
+  pop(name+'!',S.x+dir*70,240,color,dir?40:range);
+  for(const e of S.enemies){
+    const dx=e.x-S.x;
+    if(Math.abs(dx)<range&&(!dir||dx*dir>-20)){e.hp-=dmg;e.x+=(Math.sign(dx)||dir||1)*45;pop('-'+dmg,e.x,330,color)}
+  }
+  const n=S.enemies.length;S.enemies=S.enemies.filter(e=>e.hp>0);S.score+=(n-S.enemies.length)*100;
+}
+
+function spawn(){
+  S.wave++;
+  if(S.wave>4){S.state='win';say('승리! 두 손을 번쩍 들면 마을로 가요');return}
+  const boss=S.wave===4;
+  for(let i=0;i<(boss?1:S.wave+1);i++){
+    const side=i%2?-1:1;
+    let x=S.x+side*(380+i*120); if(x<40||x>WORLD-40)x=S.x-side*(380+i*120);
+    S.enemies.push({x,hp:boss?220:30,max:boss?220:30,boss,hit:0});
+  }
+  say(boss?'대왕 몬스터 등장!':S.wave+'번째 무리');
+}
+
+function update(now,dt){
+  if(S.state!=='play'||panelOpen())return;
+  if(now<S.walkUntil)S.x=Math.max(40,Math.min(WORLD-40,S.x+S.face*220*dt));
+  if(scene!=='arena')return;
+  if(!S.enemies.length)spawn();
+  const jumping=now-S.jumpT<700;
+  for(const e of S.enemies){
+    const d=S.x-e.x;
+    if(Math.abs(d)>55)e.x+=Math.sign(d)*(e.boss?55:70)*dt;
+    else if(now>e.hit){e.hit=now+1800;if(!jumping){S.hp-=e.boss?12:6;pop('아야!',S.x,300,'#ff5555')}}
+  }
+  if(S.hp<=0){S.hp=0;S.state='over';say('졌어요. 두 손을 번쩍 들면 마을로 가요')}
+}
+
+function draw(now){
+  const camX=Math.max(0,Math.min(WORLD-960,S.x-480));
+  g.fillStyle='#2b2a5e';g.fillRect(0,0,960,540);
+  g.fillStyle='#3d3b7a';for(let i=0;i<14;i++){const h=100+(i*73)%160;g.fillRect(i*200-camX*.5,GROUND-h,120,h)}
+  g.fillStyle='#4a8f5c';g.fillRect(0,GROUND,960,70);
+  g.fillStyle='#3a7348';for(let x=0;x<WORLD;x+=120)g.fillRect(x-camX,GROUND,60,12);
+  const jt=(now-S.jumpT)/700, jy=jt<1?Math.sin(jt*Math.PI)*120:0;
+  if(scene==='village')drawVillage(camX,now);
+  drawHero(S.x-camX,GROUND-jy);
+  g.textAlign='center';
+  for(const e of S.enemies){const x=e.x-camX,r=e.boss?70:32;
+    g.fillStyle=e.boss?'#b3364b':'#9b59d0';g.beginPath();g.arc(x,GROUND-r,r,0,7);g.fill();
+    g.fillStyle='#fff';g.fillRect(x-r/2,GROUND-r*1.4,r/3,r/3);g.fillRect(x+r/6,GROUND-r*1.4,r/3,r/3);
+    g.fillStyle='#000';g.fillRect(x-r,GROUND-r*2-14,r*2,7);g.fillStyle='#5f5';g.fillRect(x-r,GROUND-r*2-14,r*2*e.hp/e.max,7);
+  }
+  for(const f of S.fx){g.globalAlpha=f.life/40;g.fillStyle=f.color;g.strokeStyle=f.color;g.font='bold 30px sans-serif';
+    g.fillText(f.text,f.x-camX,f.y-(40-f.life));
+    if(f.r){g.lineWidth=6;for(let k=0;k<(f.r>100?4:1);k++){g.beginPath();g.ellipse(f.x-camX,GROUND-40-k*45,f.r*(1-f.life/60)*(1-k*.1),f.r>100?18:30,0,0,7);g.stroke()}}
+    f.life--;g.globalAlpha=1}
+  S.fx=S.fx.filter(f=>f.life>0);
+  if(scene==='arena'){g.fillStyle='#000a';g.fillRect(10,10,320,34);g.fillStyle='#ff5d6c';g.fillRect(16,16,S.hp*2,22);
+  g.fillStyle='#fff';g.font='bold 22px sans-serif';g.textAlign='left';g.fillText('점수 '+S.score,230,35)}
+  g.textAlign='center';g.font='bold 40px sans-serif';
+  if(mode!=='idle'&&!base)g.fillText('온몸이 보이게 서서 가만히! '+Math.round(calib.length/30*100)+'%',480,100);
+  g.font='bold 30px sans-serif';
+  if(mode==='idle')g.fillText('아래의 "카메라로 시작"을 눌러 주세요',480,150);
+  if(mode==='camera'&&hint)g.fillText(hint,480,522);
+  g.font='bold 40px sans-serif';
+  if(S.state==='over')g.fillText('게임 끝! 두 손 번쩍 = 마을로',480,150);
+  if(S.state==='win')g.fillText('🏆 승리! 두 손 번쩍 = 마을로',480,150);
+}
+
+function drawVillage(camX,now){
+  g.textAlign='center';
+  for(const q of SPOTS){const x=q.x-camX;
+    if(q.type==='npc'){g.font='70px sans-serif';g.fillStyle='#fff';g.fillText(q.face,x,GROUND-10)}
+    else{g.fillStyle=q.color;g.fillRect(x-110,GROUND-220,220,220);g.fillStyle='#fff';g.beginPath();g.moveTo(x-130,GROUND-220);g.lineTo(x,GROUND-290);g.lineTo(x+130,GROUND-220);g.fill();g.fillStyle='#3a2418';g.fillRect(x-40,GROUND-130,80,130)}
+    g.fillStyle='#fff';g.font='bold 26px sans-serif';g.fillText(q.name,x,q.type==='npc'?GROUND-90:GROUND-175);
+  }
+  const q=nearSpot();g.font='bold 28px sans-serif';g.fillStyle='#ffe58a';
+  if(npcSay&&now<npcSay.until)g.fillText(npcSay.q.name+': '+npcSay.text,480,90);
+  else if(q)g.fillText('🙌 두 손 번쩍 = '+(q.type==='npc'?'말하기':'들어가기'),480,90);
+}
+
+// 내 관절 그대로 움직이는 캐릭터
+function drawHero(x,ground){
+  const p=pose||fakePose(0,{});
+  const I=info(p), s=75/I.t, foot=Math.max(p[27].y,p[28].y);
+  const P=i=>({x:x+(p[i].x-I.an.x)*s,y:ground-(foot-p[i].y)*s});
+  g.lineCap='round';g.lineJoin='round';g.lineWidth=16;
+  const line=(a,b,col)=>{const A=P(a),B=P(b);g.strokeStyle=col;g.beginPath();g.moveTo(A.x,A.y);g.lineTo(B.x,B.y);g.stroke()};
+  for(const [a,b] of BONES)line(a,b,a>=23?look.pants:look.top);
+  g.fillStyle=look.top;g.beginPath();for(const i of [11,12,24,23]){const q=P(i);g.lineTo(q.x,q.y)}g.closePath();g.fill();
+  const h=P(0), dot=(x,y,r,col)=>{g.fillStyle=col;g.beginPath();g.arc(x,y,r,0,7);g.fill()};
+  if(look.hair==='긴 머리'){g.fillStyle=look.hairColor;g.fillRect(h.x-34,h.y-8,68,52)}
+  if(look.hair!=='없음')dot(h.x,h.y-6,32,look.hairColor);
+  dot(h.x,h.y+(look.hair==='없음'?0:4),28,'#ffe0b0');
+  g.fillStyle=look.hairColor;
+  if(look.hair==='뾰족 머리')for(let k=-2;k<=2;k++){g.beginPath();g.moveTo(h.x+k*12-8,h.y-24);g.lineTo(h.x+k*14,h.y-50);g.lineTo(h.x+k*12+8,h.y-24);g.fill()}
+  if(look.hat==='모자'){g.fillStyle='#e5484d';g.beginPath();g.arc(h.x,h.y-16,28,Math.PI,0);g.fill();g.fillRect(h.x+(S.face>0?0:-46),h.y-22,46,8)}
+  if(look.hat==='왕관'){g.fillStyle='#ffd700';g.beginPath();g.moveTo(h.x-24,h.y-22);for(const [dx,dy] of [[-24,-52],[-12,-36],[0,-56],[12,-36],[24,-52],[24,-22]])g.lineTo(h.x+dx,h.y+dy);g.fill()}
+  if(look.hat==='토끼 귀')for(const d of [-14,14]){g.fillStyle='#fff';g.beginPath();g.ellipse(h.x+d,h.y-48,9,26,d/80,0,7);g.fill()}
+  dot(h.x+S.face*12,h.y,5,'#222');
+  for(const i of [15,16])dot(P(i).x,P(i).y,12,'#ffe0b0');
+  for(const i of [27,28])dot(P(i).x,P(i).y,13,'#ff4444');
+}
+
+function drawCam(){
+  c.clearRect(0,0,320,240);
+  if(video&&video.readyState>=2){c.save();c.translate(320,0);c.scale(-1,1);c.drawImage(video,0,0,320,240);c.restore()}
+  if(!pose||!video)return;
+  const a=video.videoWidth/video.videoHeight||4/3, P=i=>[pose[i].x/a*320,pose[i].y*240];
+  c.strokeStyle='#0f8';c.lineWidth=3;for(const [i,j] of BONES){c.beginPath();c.moveTo(...P(i));c.lineTo(...P(j));c.stroke()}
+  c.fillStyle='#fff';for(const i of J){c.beginPath();c.arc(...P(i),4,0,7);c.fill()}
+}
+
+// 키보드 연습용 가짜 몸
+function fakePose(now,k){
+  const p=[];const set=(i,x,y)=>p[i]={x,y};
+  set(0,.66,.2);set(11,.6,.32);set(12,.72,.32);set(13,.57,.42);set(14,.75,.42);set(15,.56,.52);set(16,.76,.52);
+  set(23,.62,.55);set(24,.70,.55);set(25,.62,.72);set(26,.70,.72);set(27,.62,.9);set(28,.70,.9);
+  const dir=k.ArrowLeft?-1:k.ArrowRight?1:0;
+  if(dir){for(const i of [0,11,12,13,14,15,16])p[i].x+=dir*.07;
+    const odd=Math.floor(now/250)%2;p[odd?25:26].y-=.05;p[odd?27:28].y-=.05}
+  if(k.ArrowUp)for(const i of J)p[i].y-=.08;
+  if(k.KeyJ){set(14,.84,.32);set(16,.97,.32)}
+  if(k.KeyK){set(26,.83,.65);set(28,.95,.62)}
+  if(k.KeyL)p[0].y=.29;
+  if(k.KeyE){set(15,.57,.1);set(16,.75,.1)}
+  if(k.Semicolon)for(const i of [23,24])p[i].x+=.13;
+  return p;
+}
+
+async function startCamera(){
+  if(video){return}
+  say('카메라와 AI를 준비하는 중… (인터넷 필요)');
+  let step='camera';
+  try{
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('no camera API');
+    const v=document.createElement('video');v.muted=true;v.playsInline=true;
+    v.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480}});
+    await v.play();
+    step='ai';
+    const ver='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const V=await import(ver+'/vision_bundle.mjs');
+    const files=await V.FilesetResolver.forVisionTasks(ver+'/wasm');
+    landmarker=await V.PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'},runningMode:'VIDEO',numPoses:1});
+    video=v;mode='camera';base=null;calib=[];since=0;say('뒤로 물러나 머리부터 발끝까지 보이게 서 주세요');
+  }catch(e){
+    const why={NotAllowedError:'카메라 권한이 막혀 있어요. 앱 미리보기가 아닌 컴퓨터 크롬에서 열고 "허용"을 눌러 주세요',NotFoundError:'카메라를 찾지 못했어요',NotReadableError:'다른 앱이 카메라를 쓰고 있어요. 그 앱을 꺼 주세요'}[e.name];
+    say((step==='camera'?'[1단계 카메라] '+(why||'카메라를 켤 수 없어요'):'[2단계 AI] AI를 불러오지 못했어요. 인터넷 연결을 확인해 주세요')+' ('+e.name+': '+e.message+')');
+  }
+}
+function readCamera(now){
+  const r=landmarker.detectForVideo(video,now);
+  const l=r.landmarks&&r.landmarks[0];
+  if(!l){say('몸이 안 보여요');S.prev=null;return}
+  const a=video.videoWidth/video.videoHeight, p=[];
+  for(const i of J)p[i]={x:(1-l[i].x)*a,y:l[i].y};
+  const feet=[27,28].every(i=>l[i].visibility>.5), knees=[25,26].every(i=>l[i].visibility>.5);
+  hint=feet?'':knees?'발이 안 보여요. 뒤로 가면 발차기가 돼요':'다리가 안 보여요. 뒤로 가면 걷기와 발차기가 돼요';
+  if(!feet&&!base){pose=p;since=since||now;if(now-since<4000){say(hint);return}}
+  onPose(p,now,feet,knees);
+}
+
+function renderList(){
+  $('list').textContent='';
+  custom.forEach((a,i)=>{const li=document.createElement('li');li.textContent=(a.type==='tornado'?'🌪️ ':'👊 ')+a.name+' ';
+    const b=document.createElement('button');b.textContent='지우기';b.onclick=()=>{custom.splice(i,1);save()};li.append(b);$('list').append(li)});
+}
+function save(){try{localStorage.setItem('bodyBattleAttacks',JSON.stringify(custom.map(({name,type,poses})=>({name,type,poses}))))}catch(e){}renderList()}
+function startRecord(){
+  if(mode!=='camera'){$('recmsg').textContent='먼저 "카메라로 시작"을 눌러 주세요.';return}
+  recording={type:$('atype').value,name:$('aname').value.trim()||'내 필살기',poses:[],next:performance.now()+5000};
+}
+function stepRecord(now){
+  const r=recording,total=r.type==='combo'?3:1,left=Math.ceil((r.next-now)/1000);
+  if(left>0){$('recmsg').textContent=(r.poses.length+1)+'번째 자세: '+left;return}
+  if(!pose){r.next=now+3000;return}
+  const f=feature(pose);
+  if(diff(f,feature(fakePose(0,{})))<.3){$('recmsg').textContent='그냥 서 있는 자세와 너무 비슷해요. 더 크게!';r.next=now+3000;return}
+  r.poses.push(f);
+  if(r.poses.length<total){r.next=now+3000;return}
+  custom.push({name:r.name,type:r.type,poses:r.poses});recording=null;S.prev=null;save();
+  $('recmsg').textContent='"'+r.name+'" 저장! 창을 닫고 그 자세를 해 보세요.';
+}
+
+let last=performance.now();
+function loop(now){
+  const dt=Math.min((now-last)/1000,.05);last=now;
+  if(mode==='camera')readCamera(now);else if(mode==='keys')onPose(fakePose(now,keys),now);
+  if(recording)stepRecord(now);
+  update(now,dt);draw(now);drawCam();
+  requestAnimationFrame(loop);
+}
+$('start').onclick=startCamera;
+$('practice').onclick=()=>{if(video){video.srcObject.getTracks().forEach(t=>t.stop());video=null}mode='keys';hint='';base=null;calib=[];keys={};say('키보드 연습 모드');document.activeElement.blur()};
+$('open').onclick=()=>{$('maker').style.display='block';renderList()};
+$('close').onclick=()=>{$('maker').style.display='none';recording=null;S.prev=null};
+$('rec').onclick=startRecord;
+$('act').onclick=()=>{interact();$('act').blur()};
+$('home').onclick=()=>{$('wardrobe').style.display='none';goVillage();$('home').blur()};
+$('wclose').onclick=()=>{$('wardrobe').style.display='none';S.prev=null;S.handsLock=true};
+addEventListener('keydown',e=>{if(e.target.tagName==='INPUT')return;keys[e.code]=true;if(e.code.startsWith('Arrow'))e.preventDefault()});
+addEventListener('keyup',e=>keys[e.code]=false);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
